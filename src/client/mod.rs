@@ -904,6 +904,9 @@ enum ClientLoopEvent {
     /// Raw input bytes from stdin.
     #[cfg(unix)]
     StdinInput(Vec<u8>),
+    /// Image bytes captured before a terminal file drop is split into key events.
+    #[cfg(unix)]
+    ImageFileDrop(crate::platform::ClipboardImage),
     /// One confirmed SGR pixel report with geometry captured by the reader.
     #[cfg(unix)]
     PixelMouse(Vec<u8>, crate::input::mouse::HostGeometry),
@@ -1530,6 +1533,10 @@ async fn run_client_loop(
 
         match event {
             #[cfg(unix)]
+            ClientLoopEvent::ImageFileDrop(image) => {
+                write_image_to_server(&mut write_stream, image, "file drop")?;
+            }
+            #[cfg(unix)]
             ClientLoopEvent::StdinInput(data) => {
                 let data = if let Some(attach_escape) = &mut state.attach_escape {
                     match attach_escape.filter_input(
@@ -1597,15 +1604,15 @@ async fn run_client_loop(
                     state.remote_image_paste_key,
                 ) {
                     if let Some(image) = crate::platform::read_clipboard_image() {
-                        write_remote_image_to_server(&mut write_stream, image, "clipboard paste")?;
+                        write_image_to_server(&mut write_stream, image, "clipboard paste")?;
                         continue;
                     }
                     info!(
                         "clipboard image paste trigger received, but local clipboard has no image"
                     );
                 }
-                if let Some(image) = read_image_file_from_terminal_drop(&data, is_remote_client) {
-                    write_remote_image_to_server(&mut write_stream, image, "file drop")?;
+                if let Some(image) = read_image_file_from_terminal_drop(&data) {
+                    write_image_to_server(&mut write_stream, image, "file drop")?;
                     continue;
                 }
                 let msg = ClientMessage::Input { data };
@@ -1648,15 +1655,15 @@ async fn run_client_loop(
                     state.remote_image_paste_key,
                 ) {
                     if let Some(image) = crate::platform::read_clipboard_image() {
-                        write_remote_image_to_server(&mut write_stream, image, "clipboard paste")?;
+                        write_image_to_server(&mut write_stream, image, "clipboard paste")?;
                         continue;
                     }
                     info!(
                         "clipboard image paste trigger received, but local clipboard has no image"
                     );
                 }
-                if let Some(image) = read_image_file_from_client_events(&events, is_remote_client) {
-                    write_remote_image_to_server(&mut write_stream, image, "file drop")?;
+                if let Some(image) = read_image_file_from_client_events(&events) {
+                    write_image_to_server(&mut write_stream, image, "file drop")?;
                     continue;
                 }
                 let raw_events = events
@@ -1987,7 +1994,7 @@ fn write_to_server(stream: &mut LocalStream, msg: &ClientMessage) -> io::Result<
     protocol::write_message(stream, msg).map_err(|e| io::Error::other(e.to_string()))
 }
 
-fn write_remote_image_to_server(
+fn write_image_to_server(
     stream: &mut LocalStream,
     image: crate::platform::ClipboardImage,
     source: &'static str,
@@ -2006,7 +2013,7 @@ fn write_remote_image_to_server(
         bytes = image.bytes.len(),
         extension = image.extension,
         source,
-        "bridging local image to remote server"
+        "bridging local image to server"
     );
     write_to_server(
         stream,
@@ -2189,26 +2196,26 @@ fn should_bridge_clipboard_image_events(
 }
 
 #[cfg(unix)]
-fn read_image_file_from_terminal_drop(
-    data: &[u8],
-    is_remote_client: bool,
-) -> Option<crate::platform::ClipboardImage> {
-    let (path, extension) = image_path_from_terminal_drop(data, is_remote_client)?;
+fn read_image_file_from_terminal_drop(data: &[u8]) -> Option<crate::platform::ClipboardImage> {
+    let (path, extension) = image_path_from_terminal_drop(data)?;
     read_image_file(path, extension)
+}
+
+#[cfg(unix)]
+fn image_file_drop_event(data: &[u8]) -> Option<ClientLoopEvent> {
+    read_image_file_from_terminal_drop(data).map(ClientLoopEvent::ImageFileDrop)
 }
 
 #[cfg(any(windows, test))]
 fn read_image_file_from_client_events(
     events: &[crate::protocol::ClientInputEvent],
-    is_remote_client: bool,
 ) -> Option<crate::platform::ClipboardImage> {
     let [crate::protocol::ClientInputEvent::Paste { text }] = events else {
         return None;
     };
     let text = normalized_terminal_drop_text(text)?;
     // Windows events already carry native paths; Unix backslash unescaping would corrupt them.
-    let (path, extension) =
-        image_path_from_drop_text(strip_matching_path_quotes(text), is_remote_client)?;
+    let (path, extension) = image_path_from_drop_text(strip_matching_path_quotes(text))?;
     read_image_file(path, extension)
 }
 
@@ -2239,15 +2246,20 @@ fn read_image_file(
 }
 
 #[cfg(unix)]
-fn image_path_from_terminal_drop(
-    data: &[u8],
-    is_remote_client: bool,
-) -> Option<(std::path::PathBuf, &'static str)> {
+fn image_path_from_terminal_drop(data: &[u8]) -> Option<(std::path::PathBuf, &'static str)> {
     let bytes = bracketed_paste_payload(data).unwrap_or(data);
+    if !matches!(bytes.first(), Some(b'/') | Some(b'\'') | Some(b'"')) {
+        return None;
+    }
     let text = std::str::from_utf8(bytes).ok()?;
     let text = normalized_terminal_drop_text(text)?;
+    let text = if text.ends_with("\\ ") {
+        text
+    } else {
+        text.strip_suffix(' ').unwrap_or(text)
+    };
     let text = unescape_terminal_drop_path(strip_matching_path_quotes(text));
-    image_path_from_drop_text(&text, is_remote_client)
+    image_path_from_drop_text(&text)
 }
 
 fn normalized_terminal_drop_text(text: &str) -> Option<&str> {
@@ -2255,13 +2267,7 @@ fn normalized_terminal_drop_text(text: &str) -> Option<&str> {
     (!text.is_empty() && !text.contains(['\r', '\n'])).then_some(text)
 }
 
-fn image_path_from_drop_text(
-    text: &str,
-    is_remote_client: bool,
-) -> Option<(std::path::PathBuf, &'static str)> {
-    if !is_remote_client {
-        return None;
-    }
+fn image_path_from_drop_text(text: &str) -> Option<(std::path::PathBuf, &'static str)> {
     let path = std::path::PathBuf::from(text);
     if !path.is_absolute() {
         return None;
@@ -2893,13 +2899,13 @@ mod tests {
     }
 
     #[test]
-    fn remote_image_file_drop_bridge_reads_semantic_paste_path() {
+    fn image_file_drop_bridge_reads_semantic_paste_path() {
         let file = TempImageFile::new("PNG", b"image-bytes");
         let events = [crate::protocol::ClientInputEvent::Paste {
             text: format!("\"{}\"", file.path.display()),
         }];
 
-        let image = read_image_file_from_client_events(&events, true).unwrap();
+        let image = read_image_file_from_client_events(&events).unwrap();
 
         assert_eq!(image.extension, "png");
         assert_eq!(image.bytes, b"image-bytes");
@@ -2907,11 +2913,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remote_image_file_drop_bridge_reads_bracketed_absolute_image_path() {
+    fn image_file_drop_bridge_reads_bracketed_absolute_image_path() {
         let file = TempImageFile::new("PNG", b"image-bytes");
         let input = format!("\x1b[200~{}\x1b[201~", file.path.display());
 
-        let image = read_image_file_from_terminal_drop(input.as_bytes(), true).unwrap();
+        let image = read_image_file_from_terminal_drop(input.as_bytes()).unwrap();
 
         assert_eq!(image.extension, "png");
         assert_eq!(image.bytes, b"image-bytes");
@@ -2919,11 +2925,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remote_image_file_drop_bridge_reads_plain_quoted_path_with_newline() {
+    fn image_file_drop_bridge_reads_plain_quoted_path_with_newline() {
         let file = TempImageFile::new("jpeg", b"jpeg-bytes");
         let input = format!("'{}'\n", file.path.display());
 
-        let image = read_image_file_from_terminal_drop(input.as_bytes(), true).unwrap();
+        let image = read_image_file_from_terminal_drop(input.as_bytes()).unwrap();
 
         assert_eq!(image.extension, "jpg");
         assert_eq!(image.bytes, b"jpeg-bytes");
@@ -2931,11 +2937,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remote_image_file_drop_bridge_unescapes_spaces_in_paths() {
+    fn image_file_drop_event_reads_terminal_app_escaped_path_before_framing() {
         let file = TempImageFile::with_name_fragment("space test", "png", b"image-bytes");
-        let escaped_path = file.path.display().to_string().replace(' ', "\\ ");
+        let escaped_path = format!("{} ", file.path.display().to_string().replace(' ', "\\ "));
 
-        let image = read_image_file_from_terminal_drop(escaped_path.as_bytes(), true).unwrap();
+        let ClientLoopEvent::ImageFileDrop(image) =
+            image_file_drop_event(escaped_path.as_bytes()).unwrap()
+        else {
+            panic!("expected image file drop event");
+        };
 
         assert_eq!(image.extension, "png");
         assert_eq!(image.bytes, b"image-bytes");
@@ -2943,16 +2953,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remote_image_file_drop_bridge_ignores_non_remote_and_non_image_input() {
+    fn image_file_drop_bridge_ignores_non_image_input() {
         let file = TempImageFile::new("png", b"image-bytes");
-        let path = file.path.display().to_string();
-
-        assert!(read_image_file_from_terminal_drop(path.as_bytes(), false).is_none());
-        assert!(read_image_file_from_terminal_drop(b"relative.png\n", true).is_none());
-        assert!(read_image_file_from_terminal_drop(b"/tmp/file.txt\n", true).is_none());
+        assert!(read_image_file_from_terminal_drop(b"relative.png\n").is_none());
+        assert!(read_image_file_from_terminal_drop(b"/tmp/file.txt\n").is_none());
         assert!(read_image_file_from_terminal_drop(
-            format!("{}\nextra", file.path.display()).as_bytes(),
-            true
+            format!("{}\nextra", file.path.display()).as_bytes()
         )
         .is_none());
     }

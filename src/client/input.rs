@@ -119,6 +119,22 @@ fn unix_stdin_reader_loop(
         match reader.read(&mut scratch) {
             Ok(0) => break,
             Ok(n) => {
+                let drop_candidate = if !framer.has_pending_input() && !direct_filter.has_pending()
+                {
+                    coalesce_terminal_drop_candidate(&mut reader, n, &mut scratch)
+                } else {
+                    None
+                };
+                let data = drop_candidate.as_deref().unwrap_or(&scratch[..n]);
+                if let Some(event) = super::image_file_drop_event(data) {
+                    if !flush_unix_palette_input(&event_tx, &mut pending_palette)
+                        || event_tx.blocking_send(event).is_err()
+                    {
+                        return;
+                    }
+                    pending_mode = None;
+                    continue;
+                }
                 let sgr_pixels = *pending_mode
                     .get_or_insert_with(|| host_sgr_pixels_active.load(Ordering::Acquire));
                 if sgr_pixels {
@@ -128,7 +144,7 @@ fn unix_stdin_reader_loop(
                     );
                 }
                 let filtered = filter_direct_input(
-                    &scratch[..n],
+                    data,
                     &mut direct_filter,
                     &direct_response,
                     &direct_response_active,
@@ -147,7 +163,7 @@ fn unix_stdin_reader_loop(
                         .flat_map(|chunk| framer.push(&chunk))
                         .collect()
                 } else {
-                    framer.push(&scratch[..n])
+                    framer.push(data)
                 };
                 if !framer.has_pending_input() {
                     pending_mode = None;
@@ -215,6 +231,36 @@ fn unix_stdin_reader_loop(
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn coalesce_terminal_drop_candidate<R: Read + AsRawFd>(
+    reader: &mut R,
+    initial_len: usize,
+    scratch: &mut [u8],
+) -> Option<Vec<u8>> {
+    const MAX_PATH_BYTES: usize = 4096;
+
+    let initial = scratch.get(..initial_len)?;
+    if initial.first() != Some(&b'/') {
+        return None;
+    }
+
+    let mut candidate = initial.to_vec();
+    while candidate.len() < MAX_PATH_BYTES
+        && !candidate.ends_with(b"\n")
+        && !candidate.ends_with(b"\r")
+        && stdin_read_ready(reader, crate::raw_input::RAW_INPUT_IDLE_FLUSH_TIMEOUT_MS) == Some(true)
+    {
+        let available = (MAX_PATH_BYTES - candidate.len()).min(scratch.len());
+        match reader.read(&mut scratch[..available]) {
+            Ok(0) => break,
+            Ok(n) => candidate.extend_from_slice(&scratch[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    Some(candidate)
 }
 
 #[cfg(unix)]
@@ -606,6 +652,19 @@ mod tests {
     // Here we test the event type construction.
 
     use super::*;
+
+    #[test]
+    fn terminal_drop_candidate_coalesces_split_terminal_app_path() {
+        use std::io::Write as _;
+
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.write_all(b"tmp/screenshot\\ 2026.png\n").unwrap();
+        let mut one_byte = [b'/'];
+
+        let candidate = coalesce_terminal_drop_candidate(&mut reader, 1, &mut one_byte).unwrap();
+
+        assert_eq!(candidate, b"/tmp/screenshot\\ 2026.png\n");
+    }
 
     #[cfg(unix)]
     #[test]
